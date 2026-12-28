@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Air Replay Pro (Local)</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0e14;color:#eef3fa;font:12px -apple-system,sans-serif;touch-action:manipulation}
+.app{display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+.row{display:flex;align-items:center;gap:6px;overflow-x:auto;flex-shrink:0;padding:4px 8px;background:#141923;white-space:nowrap}
+button,select,label.btn{appearance:none;border:1px solid #2b3548;background:#1c2433;color:#eef3fa;border-radius:8px;padding:7px 10px;font-size:12px;font-weight:600}
+button.on{background:#38bdf8;color:#06131f}
+input[type=file]{display:none}
+input[type=range]{accent-color:#38bdf8}
+#stage{position:relative;flex:1;min-height:0;display:grid;gap:4px;padding:4px}
+#stage.split-h{grid-template-columns:1fr 1fr}
+#stage.split-v{grid-template-rows:1fr 1fr}
+.pane{position:relative;overflow:hidden;background:#000;border:1px solid #2b3548;border-radius:8px;min-width:0;min-height:0}
+.pane.sel{border-color:#38bdf8}
+.single .pane+.pane{display:none}
+.overlay .pane+.pane{position:absolute;inset:4px;background:none;opacity:var(--op,.45);pointer-events:none}
+.overlay .pane+.pane video{background:none}
+.overlay .pane+.pane .hud,.overlay .pane+.pane .foot{display:none}
+.layer,video,canvas{position:absolute;inset:0;width:100%;height:100%}
+video{object-fit:contain;pointer-events:none}
+canvas{touch-action:none}
+.layer{transform-origin:0 0}
+.hud,.foot{position:absolute;left:6px;right:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;z-index:5}
+.hud{top:6px;pointer-events:none}
+.hud span,.foot{background:rgba(11,14,20,.82);border-radius:8px;padding:4px 7px}
+.foot{bottom:6px}.foot input{flex:1;min-width:0}
+</style></head>
+<body><div class="app">
+<div class="row">
+<button data-mode="single" class="on">1画面</button><button data-mode="split-h">左右</button><button data-mode="split-v">上下</button><button data-mode="overlay">重ねる</button>
+<label class="btn">動画A<input type="file" id="fileA" accept="video/*"></label><label class="btn">動画B<input type="file" id="fileB" accept="video/*"></label>
+<select id="fps"><option>30</option><option selected>60</option><option>120</option><option>240</option></select>fps
+<select id="zoom"><option value="1">1x</option><option value="1.5">1.5x</option><option value="2.2">2.2x</option><option value="3">3x</option></select>
+</div>
+<div id="stage" class="single"></div>
+<div class="row">
+<button id="play">▶ 再生</button><button id="back">◀ 1コマ</button><button id="fwd">1コマ ▶</button>
+<select id="rate"><option>0.1</option><option selected>0.25</option><option>0.5</option><option>1</option></select>倍速
+<button id="sync" class="on">同期ON</button>透過B<input type="range" id="op" min=".1" max=".9" step=".05" value=".45" style="width:70px">
+</div>
+<div class="row">
+<button data-tool="pan" class="on">移動</button><button data-tool="crop">枠指定</button><button id="scan">全コマ解析</button><button id="ai">AI骨格</button><button data-tool="pose">関節修正</button><button data-tool="angle">角度3点</button><button data-tool="vline">垂直</button><button data-tool="hline">水平</button><button id="noCrop">枠解除</button><button id="noDraw">線消去</button><button id="in">IN(踏切)</button><button id="out">OUT(着地)</button>
+</div>
+<div class="row" id="status">「枠指定」で選手を囲み「全コマ解析」を押してください</div>
+</div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const S = {};
+let active = 'A', tool = 'pan', sync = true, ai = false, playing = false, zoom = 1, model, cancel = false, scanning = false;
+const EDGES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+const BODY = [11,12,23,24,25,26,27,28];
+
+for (const k of ['A','B']) {
+  const el = document.createElement('div');
+  el.className = 'pane';
+  el.innerHTML = `<div class="hud"><span>${k}: 未読込</span><span>滞空: --</span></div><div class="layer"><video playsinline muted preload="auto"></video><canvas></canvas></div><div class="foot"><button>基準${k}</button><input type="range" max="1000" value="0"><span>0.00s</span></div>`;
+  $('stage').append(el);
+  const q = x => el.querySelector(x);
+  S[k] = { el, v: q('video'), c: q('canvas'), layer: q('.layer'), name: q('.hud span'), air: q('.hud span+span'), anchorBtn: q('.foot button'), seek: q('input'), tc: q('.foot span'),
+    anchor: 0, in: null, out: null, crop: null, cropTime: 0, lm: null, lines: [], pts: [], pan: [0,0], roi: null, miss: 0, cache: new Map(), last: -1 };
+}
+const cur = () => S[active];
+const select = k => { active = k; for (const i in S) S[i].el.classList.toggle('sel', i === k); };
+const key = t => Math.round(t * 60);
+const reset = s => { s.ctr = null; s.roi = null; s.miss = 0; };
+const clearAI = s => { s.cache.clear(); s.lm = null; s.last = -1; reset(s); };
+
+function rectOf(s) {
+  const w = s.c.width, h = s.c.height, vw = s.v.videoWidth || w, vh = s.v.videoHeight || h, k = Math.min(w / vw, h / vh);
+  return { x: (w - vw * k) / 2, y: (h - vh * k) / 2, w: vw * k, h: vh * k };
+}
+
+const work = document.createElement('canvas'), wx = work.getContext('2d'), SIZE = 768;
+function detect(s, r, deg) {
+  const vw = s.v.videoWidth, vh = s.v.videoHeight, side = Math.max(r.w, r.h), a = deg * Math.PI / 180;
+  const mx = r.x + r.w / 2, my = r.y + r.h / 2;
+  work.width = work.height = SIZE;
+  wx.imageSmoothingQuality = 'high';
+  wx.translate(SIZE / 2, SIZE / 2); wx.rotate(a); wx.scale(SIZE / side, SIZE / side); wx.translate(-mx, -my);
+  wx.drawImage(s.v, 0, 0, vw, vh);
+  let best = null;
+  for (const pose of model.detect(work).landmarks || []) {
+    const lm = pose.map(p => {
+      const dx = (p.x - .5) * side, dy = (p.y - .5) * side;
+      return { x: (mx + dx * Math.cos(a) + dy * Math.sin(a)) / vw, y: (my - dx * Math.sin(a) + dy * Math.cos(a)) / vh, visibility: p.visibility ?? 1 };
+    });
+    const avg = f => BODY.reduce((n, i) => n + f(lm[i]), 0) / BODY.length;
+    const conf = avg(p => p.visibility);
+    const score = conf - .6 * Math.hypot(avg(p => p.x) * vw - mx, avg(p => p.y) * vh - my) / side;
+    if (!best || score > best.score) best = { lm, conf, score };
+  }
+  return best;
+}
+
+function find(s) {
+  const vw = s.v.videoWidth, vh = s.v.videoHeight, c = s.crop;
+  const base = s.roi || (c ? { x: c.x * vw, y: c.y * vh, w: c.w * vw, h: c.h * vh } : { x: 0, y: 0, w: vw, h: vh });
+  const grow = f => ({ x: base.x - base.w * (f - 1) / 2, y: base.y - base.h * (f - 1) / 2, w: base.w * f, h: base.h * f });
+  let best = null;
+  const attempt = (r, deg) => {
+    const p = detect(s, r, deg);
+    if (p && (!best || p.score > best.score)) best = p;
+    return best && best.conf > .7;
+  };
+  if (!attempt(base, 0) && !attempt(grow(1.6), 0))
+    for (const d of [180, 90, -90, 45, -45]) if (attempt(grow(1.3), d)) break;
+  if (!best || best.conf < .35) { if (++s.miss > 5) s.roi = null; return null; }
+  s.miss = 0;
+  const xs = best.lm.map(p => p.x * vw), ys = best.lm.map(p => p.y * vh);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const side = Math.max(64, Math.max(x1 - x0, y1 - y0) * 1.8);
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, o = s.ctr || [cx, cy];
+  s.ctr = [cx, cy];
+  s.roi = { x: cx + (cx - o[0]) - side / 2, y: cy + (cy - o[1]) - side / 2, w: side, h: side };
+  return best.lm;
+}
+
+async function loadAI() {
+  if (model) return true;
+  say('AI読込中...');
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const m = await import(base + '/+esm');
+    const files = await m.FilesetResolver.forVisionTasks(base + '/wasm');
+    const make = delegate => m.PoseLandmarker.createFromOptions(files, {
+      baseOptions: { delegate, modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task' },
+      runningMode: 'IMAGE', numPoses: 3, minPoseDetectionConfidence: .25, minPosePresenceConfidence: .25 });
+    model = await make('GPU').catch(() => make('CPU'));
+    say('AI準備完了');
+    return true;
+  } catch (e) { console.error(e); say('AI読込失敗(通信を確認)'); return false; }
+}
+
+function live(s) {
+  if (!ai || scanning) return;
+  const t = s.v.currentTime, n = key(t);
+  const hit = s.cache.get(n) || s.cache.get(n - 1) || s.cache.get(n + 1);
+  if (hit) { s.lm = hit; return; }
+  if (Math.abs(t - s.last) >= .015 && (s.cache.size || !model)) s.lm = null;
+  if (!model || !s.v.videoWidth || Math.abs(t - s.last) < .015) return;
+  if (Math.abs(t - s.last) > .3) reset(s);
+  s.last = t;
+  s.lm = find(s);
+}
+
+function angle(a, b, c) {
+  const d = Math.abs(Math.atan2(a.y - b.y, a.x - b.x) - Math.atan2(c.y - b.y, c.x - b.x)) * 180 / Math.PI;
+  return Math.round(d > 180 ? 360 - d : d);
+}
+
+function draw(s) {
+  const g = s.c.getContext('2d'), w = s.c.width, h = s.c.height, r = rectOf(s);
+  const P = p => ({ x: r.x + p.x * r.w, y: r.y + p.y * r.h });
+  const path = (color, pts) => { g.strokeStyle = color; g.lineWidth = 2.5; g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke(); };
+  const text = (t, p) => { g.font = 'bold 13px sans-serif'; g.fillStyle = 'rgba(0,0,0,.75)'; g.fillRect(p.x + 6, p.y - 16, g.measureText(t).width + 8, 20); g.fillStyle = '#22c55e'; g.fillText(t, p.x + 10, p.y - 1); };
+  g.clearRect(0, 0, w, h);
+  if (s.crop) { const a = P(s.crop); g.strokeStyle = '#f59e0b'; g.setLineDash([6,4]); g.strokeRect(a.x, a.y, s.crop.w * r.w, s.crop.h * r.h); g.setLineDash([]); }
+  for (const d of s.lines) {
+    if (d.type === 'vline') { const x = P(d).x; path('#38bdf8', [{x,y:0},{x,y:h}]); }
+    else if (d.type === 'hline') { const y = P(d).y; path('#f59e0b', [{x:0,y},{x:w,y}]); }
+    else { const p = d.pts.map(P); path('#22c55e', p); text(angle(...p) + '°', p[1]); }
+  }
+  for (const p of s.pts.map(P)) path('#22c55e', [p, {x:p.x+3,y:p.y+3}]);
+  if (!ai || !s.lm) return;
+  const p = s.lm.map(P);
+  for (const [i, j] of EDGES) path('#38bdf8', [p[i], p[j]]);
+  g.fillStyle = tool === 'pose' ? '#f59e0b' : '#fff';
+  p.slice(11).forEach(q => { g.beginPath(); g.arc(q.x, q.y, tool === 'pose' ? 6 : 3, 0, 7); g.fill(); });
+  text('L膝 ' + angle(p[23], p[25], p[27]) + '°', p[25]);
+  text('R膝 ' + angle(p[24], p[26], p[28]) + '°', p[26]);
+  const mid = (i, j) => ({ x: (p[i].x + p[j].x) / 2, y: (p[i].y + p[j].y) / 2 });
+  const sh = mid(11, 12), hip = mid(23, 24);
+  path('#f59e0b', [hip, sh]);
+  text('上体の傾き ' + Math.round(Math.abs(Math.atan2(sh.x - hip.x, hip.y - sh.y)) * 180 / Math.PI) + '°', sh);
+  text('腰 ' + angle(sh, hip, mid(25, 26)) + '°', hip);
+  graph(s, g, w, h, r);
+}
+
+// 直近3秒の膝角度(青=左、緑=右)。中央の線が現在
+function graph(s, g, w, h, r) {
+  if (s.cache.size < 2) return;
+  const now = key(s.v.currentTime), gw = w - 16, gh = 56, top = h - gh - 52;
+  g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(8, top, gw, gh);
+  g.fillStyle = '#fff'; g.fillRect(8 + gw / 2, top, 1, gh);
+  for (const [a, b, c, color] of [[23,25,27,'#38bdf8'], [24,26,28,'#22c55e']]) {
+    g.strokeStyle = color; g.beginPath();
+    let pen = false;
+    for (let d = -90; d <= 90; d++) {
+      const lm = s.cache.get(now + d);
+      if (!lm) continue;
+      const P = i => ({ x: lm[i].x * r.w, y: lm[i].y * r.h });
+      const x = 8 + (d + 90) / 180 * gw, y = top + gh - angle(P(a), P(b), P(c)) / 180 * gh;
+      pen ? g.lineTo(x, y) : g.moveTo(x, y); pen = true;
+    }
+    g.stroke();
+  }
+}
+
+function resize() { for (const s of Object.values(S)) { s.c.width = s.c.clientWidth || 1; s.c.height = s.c.clientHeight || 1; draw(s); } }
+const watcher = new ResizeObserver(() => resize());
+const layout = () => { for (const s of Object.values(S)) {
+  // 映像が画面外に出ないように移動量を制限
+  s.pan = s.pan.map((v, i) => Math.min(0, Math.max((i ? s.c.clientHeight : s.c.clientWidth) * (1 - zoom), v)));
+  s.layer.style.transform = `translate(${s.pan[0]}px,${s.pan[1]}px) scale(${zoom})`; } };
+
+function setTime(k, t) {
+  const s = S[k], o = S[k === 'A' ? 'B' : 'A'], clamp = (x, v) => Math.max(0, Math.min(v.duration, x));
+  if (!s.v.duration) return;
+  const n = clamp(t, s.v);
+  s.v.currentTime = n;
+  if (sync && o.v.duration) o.v.currentTime = clamp(o.anchor + n - s.anchor, o.v);
+}
+function stop() { playing = false; $('play').textContent = '▶ 再生'; for (const s of Object.values(S)) s.v.pause(); }
+const seekTo = (v, t) => new Promise(done => {
+  if (Math.abs(v.currentTime - t) < .001) return done();
+  const end = () => { clearTimeout(timer); v.removeEventListener('seeked', end); done(); };
+  const timer = setTimeout(end, 1500);
+  v.addEventListener('seeked', end);
+  v.currentTime = t;
+});
+
+// 外れ値と抜けたコマを前後から補正
+function smooth(s, keys) {
+  const raw = keys.map(k => s.cache.get(k));
+  const med = a => a.sort((x, y) => x - y)[a.length >> 1];
+  raw.forEach((lm, i) => {
+    const near = [-2,-1,0,1,2].map(d => raw[i + d]).filter(Boolean);
+    if (near.length < 3) return;
+    s.cache.set(keys[i], near[0].map((_, j) => {
+      const x = med(near.map(f => f[j].x)), y = med(near.map(f => f[j].y)), p = lm && lm[j];
+      return p && p.visibility >= .4 && Math.hypot(p.x - x, p.y - y) < .03 ? p : { x, y, visibility: .5 };
+    }));
+  });
+}
+
+async function scan() {
+  if (scanning) { cancel = true; return; }
+  const s = cur();
+  if (!s.v.videoWidth) return say('先に動画を読み込んでください');
+  stop(); scanning = true; cancel = false; $('scan').textContent = '中止';
+  if (await loadAI()) {
+    ai = true; $('ai').classList.add('on');
+    clearAI(s);
+    const home = s.v.currentTime, dt = 1 / Math.min(60, +$('fps').value), ranged = s.in != null && s.out > s.in;
+    const from = ranged ? Math.max(0, s.in - .5) : 0, to = ranged ? Math.min(s.v.duration, s.out + .5) : s.v.duration - .01;
+    const times = [];
+    for (let t = from; t <= to; t += dt) times.push(t);
+    const start = Math.max(0, times.findIndex(t => t >= (s.crop ? s.cropTime : from)));
+    const order = [...times.slice(start), ...times.slice(0, start).reverse()];
+    let n = 0;
+    try {
+      for (; n < order.length && !cancel; n++) {
+        if (n === times.length - start) reset(s);
+        await seekTo(s.v, order[n]);
+        s.lm = find(s);
+        if (s.lm) s.cache.set(key(order[n]), s.lm);
+        draw(s);
+        say(`解析中 ${n + 1}/${order.length}`);
+        await new Promise(r => setTimeout(r));
+      }
+      const found = s.cache.size;
+      smooth(s, times.map(key));
+      say(`解析終了: ${n}コマ中${found}コマ検出`);
+    } catch (e) { console.error(e); say('解析エラー: ' + e.message); }
+    await seekTo(s.v, home);
+    s.lm = s.cache.get(key(home)) || null;
+  }
+  scanning = false; $('scan').textContent = '全コマ解析'; draw(s);
+}
+
+for (const [k, s] of Object.entries(S)) {
+  s.el.addEventListener('pointerdown', () => { if (!scanning) select(k); }, true);
+  $('file' + k).onchange = e => {
+    const f = e.target.files[0];
+    if (!f || scanning) return;
+    stop();
+    if (s.v.src) URL.revokeObjectURL(s.v.src);
+    s.v.src = URL.createObjectURL(f);
+    Object.assign(s, { anchor: 0, in: null, out: null, crop: null, lines: [], pts: [] });
+    s.v.load();
+    say(`動画${k}を読み込み中...`);
+    clearAI(s); select(k);
+    s.name.textContent = `${k}: ${f.name.slice(0, 14)}`; s.air.textContent = '滞空: --';
+  };
+  // iOSは読み込み直後が黒画面になるため、少しシークして最初のコマを出す
+  s.v.onloadedmetadata = () => { resize(); s.v.currentTime = .001; };
+  watcher.observe(s.layer);
+  s.v.onerror = () => say(`動画${k}を読み込めません(${s.v.error?.message || 'コード' + s.v.error?.code})`);
+  s.v.onloadeddata = () => { draw(s); say(`動画${k}を読み込みました`); };
+  s.v.onseeked = () => { if (!scanning) { live(s); draw(s); } };
+  s.seek.oninput = () => { if (!scanning) setTime(k, s.seek.value / 1000 * s.v.duration); };
+  s.anchorBtn.onclick = () => { s.anchor = s.v.currentTime; say(`基準${k}: ${s.anchor.toFixed(2)}s`); };
+
+  let drag = null;
+  const norm = e => {
+    const b = s.c.getBoundingClientRect(), r = rectOf(s), c = n => Math.max(0, Math.min(1, n));
+    return { x: c(((e.clientX - b.left) / b.width * s.c.width - r.x) / r.w), y: c(((e.clientY - b.top) / b.height * s.c.height - r.y) / r.h) };
+  };
+  s.c.onpointerdown = e => {
+    if (scanning) return;
+    s.c.setPointerCapture(e.pointerId);
+    const p = norm(e);
+    drag = { p, x: e.clientX, y: e.clientY, pan: [...s.pan], joint: -1 };
+    if (tool === 'crop') { s.crop = { ...p, w: .01, h: .01 }; s.cropTime = s.v.currentTime; clearAI(s); }
+    if (tool === 'pose' && s.lm) {
+      let best = .05;
+      s.lm.forEach((q, i) => { const d = Math.hypot(q.x - p.x, q.y - p.y); if (d < best) { best = d; drag.joint = i; } });
+    }
+    if (tool === 'vline' || tool === 'hline') s.lines.push({ type: tool, ...p });
+    if (tool === 'angle') { s.pts.push(p); if (s.pts.length === 3) { s.lines.push({ type: 'angle', pts: s.pts }); s.pts = []; } }
+    draw(s);
+  };
+  s.c.onpointermove = e => {
+    if (!drag) return;
+    const p = norm(e);
+    if (tool === 'pan') { s.pan = [drag.pan[0] + e.clientX - drag.x, drag.pan[1] + e.clientY - drag.y]; layout(); }
+    if (tool === 'crop') s.crop = { x: Math.min(p.x, drag.p.x), y: Math.min(p.y, drag.p.y), w: Math.max(.03, Math.abs(p.x - drag.p.x)), h: Math.max(.03, Math.abs(p.y - drag.p.y)) };
+    if (tool === 'pose' && drag.joint >= 0) { s.lm = s.lm.map((q, i) => i === drag.joint ? { ...p, visibility: 1 } : q); s.cache.set(key(s.v.currentTime), s.lm); }
+    draw(s);
+  };
+  s.c.onpointerup = s.c.onpointercancel = () => { drag = null; if (tool === 'crop') { live(s); draw(s); } };
+}
+
+document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
+  document.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('on', x === b));
+  $('stage').className = b.dataset.mode;
+  for (const s of Object.values(S)) s.pan = [0, 0];
+  zoom = 1; $('zoom').value = '1'; layout(); resize();
+});
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => {
+  tool = b.dataset.tool;
+  document.querySelectorAll('[data-tool]').forEach(x => x.classList.toggle('on', x === b));
+  for (const s of Object.values(S)) { s.pts = []; draw(s); }
+});
+$('op').oninput = e => $('stage').style.setProperty('--op', e.target.value);
+$('zoom').onchange = e => {
+  const next = +e.target.value, k = next / zoom;
+  for (const s of Object.values(S)) {
+    const c = [s.c.clientWidth / 2, s.c.clientHeight / 2];
+    s.pan = next === 1 ? [0, 0] : s.pan.map((v, i) => c[i] - (c[i] - v) * k);
+  }
+  zoom = next; layout();
+};
+$('sync').onclick = e => { sync = !sync; e.target.classList.toggle('on', sync); e.target.textContent = sync ? '同期ON' : '同期OFF'; };
+$('play').onclick = () => {
+  if (scanning || !cur().v.src) return;
+  if (playing) return stop();
+  playing = true; $('play').textContent = '❚❚ 停止';
+  for (const [k, s] of Object.entries(S)) if (s.v.src && (sync || k === active)) { s.v.playbackRate = +$('rate').value; s.v.play().catch(() => {}); }
+};
+$('rate').onchange = () => { for (const s of Object.values(S)) s.v.playbackRate = +$('rate').value; };
+const step = d => { if (!scanning) { stop(); setTime(active, cur().v.currentTime + d / +$('fps').value); } };
+$('back').onclick = () => step(-1);
+$('fwd').onclick = () => step(1);
+$('scan').onclick = scan;
+$('ai').onclick = async e => {
+  if (scanning) return;
+  ai = !ai; e.target.classList.toggle('on', ai);
+  if (ai && await loadAI()) for (const s of Object.values(S)) { s.last = -1; live(s); }
+  resize();
+};
+$('noCrop').onclick = () => { if (!scanning) { cur().crop = null; clearAI(cur()); draw(cur()); } };
+$('noDraw').onclick = () => { cur().lines = []; cur().pts = []; draw(cur()); };
+for (const which of ['in','out']) $(which).onclick = () => {
+  const s = cur(); s[which] = s.v.currentTime;
+  if (s.in != null && s.out > s.in) s.air.textContent = `滞空: ${(s.out - s.in).toFixed(2)}s`;
+  say(`${which.toUpperCase()}: ${s[which].toFixed(2)}s`);
+};
+(function loop() {
+  for (const s of Object.values(S)) {
+    const t = s.v.currentTime;
+    s.tc.textContent = t.toFixed(2) + 's';
+    if (s.v.duration) s.seek.value = t / s.v.duration * 1000;
+    if (playing) { live(s); draw(s); }
+  }
+  requestAnimationFrame(loop);
+})();
+select('A'); resize();
+</script></body></html>
